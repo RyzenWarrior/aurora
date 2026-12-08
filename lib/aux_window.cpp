@@ -44,6 +44,10 @@ struct Source {
 std::mutex g_surfaceMutex;
 std::mutex g_mutex;
 bool g_active = false;
+// Offscreen mode (CreateInfo::offscreen): no window, no surface; g_surfaceConfig
+// only carries the target size and format, and present() only renders the
+// capture pass.
+bool g_offscreen = false;
 SDL_Window* g_window = nullptr;
 SDL_WindowID g_windowId = 0;
 wgpu::Surface g_surface;
@@ -195,7 +199,37 @@ bool create(const CreateInfo& info) {
     return false;
   }
   std::scoped_lock locks{g_surfaceMutex, g_mutex};
-  if (g_window != nullptr) {
+  if (g_window != nullptr || g_offscreen) {
+    return true;
+  }
+
+  if (info.offscreen) {
+    if (info.width == 0 || info.height == 0) {
+      Log.error("create: offscreen target needs a size");
+      return false;
+    }
+    g_surfaceConfig = wgpu::SurfaceConfiguration{
+        .device = webgpu::g_device,
+        .format = webgpu::g_graphicsConfig.surfaceConfiguration.format,
+        .usage = wgpu::TextureUsage::RenderAttachment,
+        .width = info.width,
+        .height = info.height,
+        .presentMode = wgpu::PresentMode::Fifo,
+    };
+    const wgpu::SamplerDescriptor samplerDescriptor{
+        .label = "Aux Blit Sampler",
+        .addressModeU = wgpu::AddressMode::ClampToEdge,
+        .addressModeV = wgpu::AddressMode::ClampToEdge,
+        .addressModeW = wgpu::AddressMode::ClampToEdge,
+        .magFilter = wgpu::FilterMode::Linear,
+        .minFilter = wgpu::FilterMode::Linear,
+    };
+    g_sampler = webgpu::g_device.CreateSampler(&samplerDescriptor);
+    g_offscreen = true;
+    g_closeRequested = false;
+    g_needsConfigure = false;
+    g_active = true;
+    Log.info("Aux offscreen target created ({}x{} px)", info.width, info.height);
     return true;
   }
 
@@ -288,7 +322,7 @@ bool create(const CreateInfo& info) {
 void destroy() {
   {
     std::lock_guard lock{g_mutex};
-    if (g_window == nullptr) {
+    if (g_window == nullptr && !g_offscreen) {
       return;
     }
     g_active = false;
@@ -303,6 +337,7 @@ void destroy() {
     g_surface = {};
   }
   g_sampler = {};
+  g_offscreen = false;
   if (g_window != nullptr) {
     SDL_DestroyWindow(g_window);
     g_window = nullptr;
@@ -366,7 +401,7 @@ bool consume_close_request() { return g_closeRequested.exchange(false); }
 
 bool get_surface_size(uint32_t* width, uint32_t* height) {
   std::lock_guard lock{g_mutex};
-  if (!g_active || !g_surface) {
+  if (!g_active || (!g_surface && !g_offscreen)) {
     return false;
   }
   *width = g_surfaceConfig.width;
@@ -530,12 +565,14 @@ void present() {
   uint32_t surfaceWidth = 0;
   uint32_t surfaceHeight = 0;
   wgpu::TextureFormat surfaceFormat = wgpu::TextureFormat::Undefined;
+  bool offscreen = false;
   {
     std::lock_guard lock{g_mutex};
     consume_native_window_locked();
-    if (!g_active || !g_surface) {
+    if (!g_active || (!g_surface && !g_offscreen)) {
       return;
     }
+    offscreen = g_offscreen;
     if (g_needsConfigure.exchange(false)) {
       configure_surface_locked(g_pendingWidth.load(), g_pendingHeight.load());
     }
@@ -547,23 +584,32 @@ void present() {
     surfaceFormat = g_surfaceConfig.format;
   }
 
+  // Offscreen: there is nothing to acquire or present; only a requested
+  // capture is rendered (below), so an idle frame costs nothing.
   wgpu::SurfaceTexture surfaceTexture;
-  surface.GetCurrentTexture(&surfaceTexture);
-  switch (surfaceTexture.status) {
-  case wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal:
-    break;
-  case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
-  case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
-    g_needsConfigure = true;
-    return;
-  default:
-    Log.warn("Aux surface texture unavailable: {}", static_cast<int>(surfaceTexture.status));
-    return;
+  if (offscreen) {
+    std::lock_guard captureLock{g_captureMutex};
+    if (g_captureState != CaptureState::Armed) {
+      return;
+    }
+  } else {
+    surface.GetCurrentTexture(&surfaceTexture);
+    switch (surfaceTexture.status) {
+    case wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal:
+      break;
+    case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
+    case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
+      g_needsConfigure = true;
+      return;
+    default:
+      Log.warn("Aux surface texture unavailable: {}", static_cast<int>(surfaceTexture.status));
+      return;
+    }
   }
-  const auto view = surfaceTexture.texture.CreateView();
-
   const wgpu::CommandEncoderDescriptor encoderDescriptor{.label = "Aux window encoder"};
   const auto encoder = webgpu::g_device.CreateCommandEncoder(&encoderDescriptor);
+  const wgpu::TextureView view =
+      offscreen ? wgpu::TextureView{} : surfaceTexture.texture.CreateView();
   const std::array attachments{
       wgpu::RenderPassColorAttachment{
           .view = view,
@@ -624,7 +670,7 @@ void present() {
     pass.Draw(3);
   };
 
-  {
+  if (!offscreen) {
     const auto pass = encoder.BeginRenderPass(&renderPassDescriptor);
     record_blit(pass);
     pass.End();
@@ -749,6 +795,9 @@ void present() {
         });
   }
 
+  if (offscreen) {
+    return;
+  }
   const wgpu::ConvertibleStatus status = surface.Present();
   if (!status) {
     Log.warn("Aux surface present failed");

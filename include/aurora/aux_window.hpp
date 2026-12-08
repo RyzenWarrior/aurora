@@ -28,6 +28,13 @@ struct CreateInfo {
   // points, not pixels). Leave false for a real on-screen window, where
   // normal DPI-aware sizing is what's wanted.
   bool exactPixelSize = false;
+  // No OS window and no swapchain at all: the dashboard is only rendered into
+  // the capture target, at exactly width x height pixels, for consumers that
+  // read every frame back (request_capture/take_capture) and show it
+  // somewhere else — e.g. a helper process on a Linux handheld's bottom
+  // screen. Unlike `hidden`, nothing is ever presented, so there is no
+  // vsync/frame-callback for an unmapped window to stall on.
+  bool offscreen = false;
 };
 
 /// Create the auxiliary display-only window. Requires the graphics device to be
